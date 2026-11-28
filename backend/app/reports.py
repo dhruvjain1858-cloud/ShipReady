@@ -92,10 +92,13 @@ def container_plan(conn):
         GROUP BY o.id, o.destination_port, o.ship_by, r.slack_days
         ORDER BY o.destination_port, o.ship_by""").fetchall()
     today = today_from_db(conn)
-    by_port = defaultdict(list)
+    by_port, needs_rebooking = defaultdict(list), []
     for oid, port, ship_by, slack, cbm in rows:
-        if ship_by >= today:                 # missed-cutoff orders need rebooking, not planning
-            by_port[port].append({"order_id": oid, "ship_by": ship_by, "slack": slack, "cbm": float(cbm)})
+        # Orders that already missed, or will miss, their cut-off need a new vessel first.
+        if ship_by < today or (slack is not None and slack < 0):
+            needs_rebooking.append(oid)
+            continue
+        by_port[port].append({"order_id": oid, "ship_by": ship_by, "slack": slack, "cbm": float(cbm)})
 
     groups, separate_total, combined_total = [], 0, 0
     for port, orders in by_port.items():
@@ -120,7 +123,7 @@ def container_plan(conn):
                            "total_cbm": round(sum(m["cbm"] for m in members), 2),
                            "containers": combined, "containers_if_separate": separate})
     return {"groups": groups, "containers_separate": separate_total,
-            "containers_consolidated": combined_total}
+            "containers_consolidated": combined_total, "needs_rebooking": needs_rebooking}
 
 
 def on_time(conn):

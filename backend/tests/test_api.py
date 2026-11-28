@@ -72,6 +72,8 @@ def test_reports(client):
     assert b["bottleneck"] == "polishing"
     c = client.get("/api/reports/containers").json()
     assert c["containers_consolidated"] <= c["containers_separate"]
+    planned = {o for g in c["groups"] for o in g["orders"]}
+    assert {"EO-2701", "EO-2703"} <= set(c["needs_rebooking"]) and not planned & set(c["needs_rebooking"])
     m = client.get("/api/reports/margins").json()
     assert any(x["below_target"] for x in m) and all("margin_pct" in x for x in m)
     assert 0 <= client.get("/api/reports/on-time").json()["on_time_pct"] <= 100
