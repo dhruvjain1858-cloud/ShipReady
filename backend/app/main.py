@@ -1,0 +1,237 @@
+"""ExportOps Intelligence API.
+
+    uvicorn app.main:app --reload       (from backend/, with EXPORTOPS_DSN set)
+
+Every write recomputes the risk snapshot in the same request, so the order list,
+the reports and the copilot always see current risk.
+"""
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import db, reports
+from .importer import ImportError_, import_csv
+from .risk import assess, load_open_orders, load_stages, refresh_snapshot, today_from_db
+
+MAX_UPLOAD_BYTES = 1_000_000
+
+
+@asynccontextmanager
+async def lifespan(app):
+    yield
+    db.close()
+
+
+app = FastAPI(title="ExportOps Intelligence", lifespan=lifespan)
+
+
+def _risk_dict(r):
+    return {"level": r.level, "slack_days": r.slack_days, "current_stage": r.current_stage,
+            "flags": [vars(f) for f in r.flags]}
+
+
+# ---- dashboard ---------------------------------------------------------------
+
+@app.get("/api/brief")
+def brief():
+    with db.pool().connection() as conn:
+        return reports.daily_brief(conn)
+
+
+@app.get("/api/meta")
+def meta():
+    with db.pool().connection() as conn:
+        data = db.one(conn, "SELECT value FROM app_meta WHERE key = 'data'")
+        return {"today": today_from_db(conn).isoformat(), "data": data["value"] if data else "real"}
+
+
+# ---- orders ------------------------------------------------------------------
+
+@app.get("/api/orders")
+def list_orders(risk: str | None = None, port: str | None = None, status: str | None = None):
+    sql = """
+        SELECT o.id, b.name AS buyer, o.destination_port AS port, o.order_date, o.ship_by, o.status,
+               o.shipped_on, s.stage_code AS current_stage, s.started_on AS stage_started,
+               r.level AS risk, r.slack_days, r.reasons
+        FROM orders o JOIN buyers b ON b.id = o.buyer_id
+        LEFT JOIN order_stage_log s ON s.order_id = o.id AND s.completed_on IS NULL
+        LEFT JOIN risk_snapshot r ON r.order_id = o.id
+        WHERE (%(risk)s::text IS NULL OR r.level = %(risk)s)
+          AND (%(port)s::text IS NULL OR o.destination_port = %(port)s)
+          AND (%(status)s::text IS NULL OR o.status = %(status)s)
+        ORDER BY CASE r.level WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
+                 r.slack_days NULLS LAST, o.ship_by"""
+    with db.pool().connection() as conn:
+        return db.rows(conn, sql, {"risk": risk, "port": port, "status": status})
+
+
+@app.get("/api/orders/{order_id}")
+def get_order(order_id: str):
+    with db.pool().connection() as conn:
+        order = db.one(conn, """SELECT o.*, b.name AS buyer, b.country FROM orders o
+                                JOIN buyers b ON b.id = o.buyer_id WHERE o.id = %s""", (order_id,))
+        if order is None:
+            raise HTTPException(404, "order not found")
+        order["lines"] = db.rows(conn, """SELECT l.sku, p.name, l.qty, l.unit_price,
+                                          round(l.qty * p.cbm_per_unit, 2) AS cbm
+                                          FROM order_lines l JOIN products p ON p.sku = l.sku
+                                          WHERE l.order_id = %s ORDER BY l.sku""", (order_id,))
+        order["stages"] = db.rows(conn, """SELECT st.code, st.name, st.normal_days, s.started_on,
+                                           s.completed_on, s.qc_passed
+                                           FROM stages st LEFT JOIN order_stage_log s
+                                             ON s.stage_code = st.code AND s.order_id = %s
+                                           ORDER BY st.seq""", (order_id,))
+        order["issues"] = db.rows(conn, "SELECT * FROM material_issues WHERE order_id = %s ORDER BY id",
+                                  (order_id,))
+        order["margin"] = next((m for m in reports.margins(conn) if m["order_id"] == order_id), None)
+        open_ = load_open_orders(conn, order_id)
+        order["risk"] = _risk_dict(assess(open_[0], load_stages(conn), today_from_db(conn))) if open_ else None
+        return order
+
+
+class Advance(BaseModel):
+    qc_passed: bool | None = None
+
+
+@app.post("/api/orders/{order_id}/advance")
+def advance(order_id: str, body: Advance):
+    """Finish the current stage and start the next one. QC needs a pass/fail result."""
+    with db.pool().connection() as conn:
+        with conn.transaction():
+            # Lock the order so two people clicking at once can't both advance it.
+            order = db.one(conn, "SELECT status FROM orders WHERE id = %s FOR UPDATE", (order_id,))
+            if order is None:
+                raise HTTPException(404, "order not found")
+            current = db.one(conn, """SELECT s.stage_code, st.seq FROM order_stage_log s
+                                      JOIN stages st ON st.code = s.stage_code
+                                      WHERE s.order_id = %s AND s.completed_on IS NULL""", (order_id,))
+            if order["status"] != "in_production" or current is None:
+                raise HTTPException(409, "order is not in production")
+            today = today_from_db(conn)
+            if current["stage_code"] == "qc":
+                if body.qc_passed is None:
+                    raise HTTPException(422, "QC needs qc_passed: true or false")
+                if not body.qc_passed:
+                    conn.execute("UPDATE order_stage_log SET qc_passed = false "
+                                 "WHERE order_id = %s AND stage_code = 'qc'", (order_id,))
+                    refresh_snapshot(conn)
+                    return {"order_id": order_id, "stage": "qc", "result": "failed; rework needed"}
+            conn.execute("""UPDATE order_stage_log SET completed_on = %s,
+                            qc_passed = CASE WHEN stage_code = 'qc' THEN true ELSE qc_passed END
+                            WHERE order_id = %s AND completed_on IS NULL""", (today, order_id))
+            nxt = db.one(conn, "SELECT code FROM stages WHERE seq = %s", (current["seq"] + 1,))
+            if nxt:
+                conn.execute("INSERT INTO order_stage_log (order_id, stage_code, started_on) VALUES (%s, %s, %s)",
+                             (order_id, nxt["code"], today))
+            else:
+                conn.execute("UPDATE orders SET status = 'ready' WHERE id = %s", (order_id,))
+            refresh_snapshot(conn)
+            return {"order_id": order_id, "completed": current["stage_code"],
+                    "now": nxt["code"] if nxt else "ready to ship"}
+
+
+@app.post("/api/orders/{order_id}/ship")
+def ship(order_id: str):
+    with db.pool().connection() as conn:
+        with conn.transaction():
+            row = db.one(conn, "SELECT status FROM orders WHERE id = %s FOR UPDATE", (order_id,))
+            if row is None:
+                raise HTTPException(404, "order not found")
+            if row["status"] != "ready":
+                raise HTTPException(409, "only packed (ready) orders can be shipped")
+            conn.execute("UPDATE orders SET status = 'shipped', shipped_on = %s WHERE id = %s",
+                         (today_from_db(conn), order_id))
+            refresh_snapshot(conn)
+    return {"order_id": order_id, "status": "shipped"}
+
+
+class Issue(BaseModel):
+    description: str = Field(min_length=3, max_length=200)
+
+
+@app.post("/api/orders/{order_id}/issues", status_code=201)
+def raise_issue(order_id: str, body: Issue):
+    with db.pool().connection() as conn:
+        with conn.transaction():
+            if db.one(conn, "SELECT 1 AS x FROM orders WHERE id = %s", (order_id,)) is None:
+                raise HTTPException(404, "order not found")
+            issue = db.one(conn, """INSERT INTO material_issues (order_id, description, raised_on)
+                                    VALUES (%s, %s, %s) RETURNING *""",
+                           (order_id, body.description.strip(), today_from_db(conn)))
+            refresh_snapshot(conn)
+            return issue
+
+
+@app.post("/api/issues/{issue_id}/resolve")
+def resolve_issue(issue_id: int):
+    with db.pool().connection() as conn:
+        with conn.transaction():
+            row = db.one(conn, """UPDATE material_issues SET resolved_on = %s
+                                  WHERE id = %s AND resolved_on IS NULL RETURNING id""",
+                         (today_from_db(conn), issue_id))
+            if row is None:
+                raise HTTPException(404, "open issue not found")
+            refresh_snapshot(conn)
+    return {"id": issue_id, "resolved": True}
+
+
+# ---- reports -----------------------------------------------------------------
+
+@app.get("/api/reports/bottlenecks")
+def bottlenecks():
+    with db.pool().connection() as conn:
+        return reports.bottlenecks(conn)
+
+
+@app.get("/api/reports/margins")
+def margins(only_open: bool = False):
+    with db.pool().connection() as conn:
+        return reports.margins(conn, only_open)
+
+
+@app.get("/api/reports/containers")
+def containers():
+    with db.pool().connection() as conn:
+        return reports.container_plan(conn)
+
+
+@app.get("/api/reports/on-time")
+def on_time():
+    with db.pool().connection() as conn:
+        return reports.on_time(conn)
+
+
+# ---- import ------------------------------------------------------------------
+
+@app.post("/api/import")
+async def upload(file: UploadFile):
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "file is larger than 1 MB")
+    try:
+        text = data.decode("utf-8-sig")             # Excel adds a BOM to UTF-8 CSVs
+    except UnicodeDecodeError:
+        raise HTTPException(400, "file must be a UTF-8 CSV")
+    with db.pool().connection() as conn:
+        try:
+            ids = import_csv(conn, text)
+        except ImportError_ as e:
+            raise HTTPException(422, {"message": str(e), "errors": e.errors})
+        refresh_snapshot(conn)
+    return {"imported": len(ids), "order_ids": ids}
+
+
+# ---- frontend (built React app), if present ---------------------------------
+
+DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if DIST.exists():
+    app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def spa(path: str):
+        return FileResponse(DIST / "index.html")
