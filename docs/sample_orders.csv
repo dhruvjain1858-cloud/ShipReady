@@ -1,0 +1,4 @@
+order_id,buyer,country,port,order_date,ship_by,sku,qty,unit_price
+NEW-101,Hudson Home Co,USA,New York,2026-11-18,2026-12-30,SH-TBL-01,40,52.00
+NEW-101,Hudson Home Co,USA,New York,2026-11-18,2026-12-30,BR-LMP-01,100,34.50
+NEW-102,Oslo Living AS,Norway,Oslo,2026-11-19,2027-01-15,TX-RUG-01,30,98.00

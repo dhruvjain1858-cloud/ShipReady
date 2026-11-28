@@ -38,7 +38,7 @@ export default function Reports() {
       <Loading state={containers}>{(c) => (<>
         <p>Shipping each order on its own needs <b>{c.containers_separate}</b> containers; sharing loads to the same port
           in the same week needs <b>{c.containers_consolidated}</b>. Only orders that can be ready by the group's earliest cut-off are combined.</p>
-        {c.needs_rebooking.length > 0 && <p className="muted">Left out because they will miss or have missed their cut-off and need a new vessel first:{" "}
+        {c.needs_rebooking?.length > 0 && <p className="muted">Left out because they will miss or have missed their cut-off and need a new vessel first:{" "}
           {c.needs_rebooking.map((o, i) => <span key={o}>{i > 0 && ", "}{orderLink(o)}</span>)}</p>}
         <table>
           <thead><tr><th>Port</th><th>Ship by</th><th>Orders</th><th>Volume</th><th>Containers</th></tr></thead>
