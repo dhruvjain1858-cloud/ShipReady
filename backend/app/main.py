@@ -14,8 +14,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, reports
+from . import copilot, db, reports
 from .importer import ImportError_, import_csv
+from .llm import LLMError, client_from_env
 from .risk import assess, load_open_orders, load_stages, refresh_snapshot, today_from_db
 
 MAX_UPLOAD_BYTES = 1_000_000
@@ -204,6 +205,25 @@ def containers():
 def on_time():
     with db.pool().connection() as conn:
         return reports.on_time(conn)
+
+
+# ---- AI copilot --------------------------------------------------------------
+
+class Question(BaseModel):
+    question: str = Field(min_length=3, max_length=300)
+
+
+@app.post("/api/copilot")
+def ask_copilot(body: Question):
+    llm = client_from_env()
+    if llm is None:
+        raise HTTPException(503, "The copilot needs an LLM. Set EXPORTOPS_LLM and an API key (see README).")
+    with db.pool().connection() as conn:
+        try:
+            ans = copilot.ask(llm, conn, body.question)
+        except LLMError as e:
+            raise HTTPException(502, str(e))
+    return {k: v for k, v in vars(ans).items() if k != "trace"} | {"retries": ans.attempts - 1}
 
 
 # ---- import ------------------------------------------------------------------
