@@ -6,10 +6,13 @@ Every write recomputes the risk snapshot in the same request, so the order list,
 the reports and the copilot always see current risk.
 """
 
+import asyncio
+import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -17,9 +20,18 @@ from pydantic import BaseModel, Field
 from . import copilot, db, reports
 from .importer import ImportError_, import_csv
 from .llm import LLMError, client_from_env
+from .seed import seed, seed_if_empty
 from .risk import assess, load_open_orders, load_stages, refresh_snapshot, today_from_db
 
 MAX_UPLOAD_BYTES = 1_000_000
+# Public demo (on by default on Vercel): data loads itself on first visit, a daily job
+# resets it, and the AI copilot is off so visitors can't spend the owner's API credit.
+DEMO = os.environ.get("EXPORTOPS_DEMO") == "1" or db.SERVERLESS
+PUBLIC_COPILOT = os.environ.get("EXPORTOPS_PUBLIC_COPILOT") == "1"
+RESET_MIN_INTERVAL_S = 3600
+DEMO_MAX_IMPORT_ROWS = 50        # public demo: small imports only,
+DEMO_MAX_ORDERS = 300            # and a ceiling so visitors can't fill the free database
+_data_checked = False
 
 
 @asynccontextmanager
@@ -28,7 +40,17 @@ async def lifespan(app):
     db.close()
 
 
-app = FastAPI(title="ExportOps Intelligence", lifespan=lifespan)
+app = FastAPI(title="ShipReady", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def ensure_demo_data(request: Request, call_next):
+    """In demo mode, load the demo data the first time an empty database is used."""
+    global _data_checked
+    if DEMO and not _data_checked and request.url.path.startswith("/api/"):
+        await asyncio.to_thread(seed_if_empty, db.DSN)
+        _data_checked = True
+    return await call_next(request)
 
 
 def _risk_dict(r):
@@ -48,7 +70,27 @@ def brief():
 def meta():
     with db.pool().connection() as conn:
         data = db.one(conn, "SELECT value FROM app_meta WHERE key = 'data'")
-        return {"today": today_from_db(conn).isoformat(), "data": data["value"] if data else "real"}
+        return {"today": today_from_db(conn).isoformat(), "data": data["value"] if data else "real",
+                "demo": DEMO, "copilot": (not DEMO or PUBLIC_COPILOT) and client_from_env() is not None}
+
+
+@app.get("/api/demo/reset")
+def reset_demo(request: Request):
+    """Restore the demo data. Called once a day by a Vercel cron job.
+    Only in demo mode; if CRON_SECRET is set it is required, and resets are spaced an hour apart."""
+    if not DEMO:
+        raise HTTPException(404, "not found")
+    secret = os.environ.get("CRON_SECRET")
+    if secret and request.headers.get("authorization") != f"Bearer {secret}":
+        raise HTTPException(401, "unauthorized")
+    with db.pool().connection() as conn:
+        last = db.one(conn, "SELECT value FROM app_meta WHERE key = 'reset_at'")
+    if last and time.time() - float(last["value"]) < RESET_MIN_INTERVAL_S:
+        return {"reset": False, "reason": "reset less than an hour ago"}
+    seed(db.DSN)
+    with db.pool().connection() as conn:
+        conn.execute("INSERT INTO app_meta VALUES ('reset_at', %s)", (str(time.time()),))
+    return {"reset": True}
 
 
 # ---- orders ------------------------------------------------------------------
@@ -215,6 +257,9 @@ class Question(BaseModel):
 
 @app.post("/api/copilot")
 def ask_copilot(body: Question):
+    if DEMO and not PUBLIC_COPILOT:
+        raise HTTPException(503, "The AI copilot is switched off in this public demo so visitors can't use the "
+                                 "owner's API credit. Run ShipReady locally with an API key to try it (see README).")
     llm = client_from_env()
     if llm is None:
         raise HTTPException(503, "The copilot needs an LLM. Set EXPORTOPS_LLM and an API key (see README).")
@@ -223,6 +268,8 @@ def ask_copilot(body: Question):
             ans = copilot.ask(llm, conn, body.question)
         except LLMError as e:
             raise HTTPException(502, str(e))
+        except copilot.CopilotUnavailable as e:
+            raise HTTPException(503, str(e))
     return {k: v for k, v in vars(ans).items() if k != "trace"} | {"retries": ans.attempts - 1}
 
 
@@ -237,7 +284,11 @@ async def upload(file: UploadFile):
         text = data.decode("utf-8-sig")             # Excel adds a BOM to UTF-8 CSVs
     except UnicodeDecodeError:
         raise HTTPException(400, "file must be a UTF-8 CSV")
+    if DEMO and text.count("\n") > DEMO_MAX_IMPORT_ROWS + 1:
+        raise HTTPException(413, f"The public demo accepts at most {DEMO_MAX_IMPORT_ROWS} rows per file.")
     with db.pool().connection() as conn:
+        if DEMO and db.one(conn, "SELECT count(*) AS n FROM orders")["n"] >= DEMO_MAX_ORDERS:
+            raise HTTPException(409, "The public demo is full for today; it resets every night.")
         try:
             ids = import_csv(conn, text)
         except ImportError_ as e:

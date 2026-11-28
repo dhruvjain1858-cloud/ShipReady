@@ -90,11 +90,15 @@ INSERT INTO stages VALUES
     ('packing',   'Packing',   6, 2);
 
 -- Read-only role for the AI copilot: a second safety layer under the SQL guard.
+-- Some hosted databases don't let the app user create roles; setup still succeeds there,
+-- and the copilot reports that it is unavailable instead of running without this layer.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'copilot_ro') THEN
     CREATE ROLE copilot_ro NOLOGIN;
   END IF;
+  EXECUTE 'GRANT USAGE ON SCHEMA public TO copilot_ro';
+  EXECUTE 'GRANT SELECT ON stages, buyers, products, orders, order_lines, order_stage_log,
+                         material_issues, risk_snapshot TO copilot_ro';
+EXCEPTION WHEN insufficient_privilege THEN
+  RAISE NOTICE 'copilot_ro role not set up: %', SQLERRM;
 END $$;
-GRANT USAGE ON SCHEMA public TO copilot_ro;
-GRANT SELECT ON stages, buyers, products, orders, order_lines, order_stage_log,
-               material_issues, risk_snapshot TO copilot_ro;

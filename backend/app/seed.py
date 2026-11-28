@@ -158,7 +158,7 @@ def seed(dsn):
     rng = random.Random(RNG_SEED)
     schema = Path(__file__).with_name("schema.sql").read_text()
     orders, lines, logs, issues = generate(rng)
-    with psycopg.connect(dsn, autocommit=False) as conn:
+    with psycopg.connect(dsn, autocommit=False, prepare_threshold=None) as conn:
         conn.execute(schema)
         conn.execute("INSERT INTO app_meta VALUES ('today', %s), ('data', 'synthetic')", (TODAY.isoformat(),))
         with conn.cursor() as cur:
@@ -171,9 +171,27 @@ def seed(dsn):
                             "VALUES (%s, %s, %s, %s)", issues)
         conn.commit()
     from .risk import refresh_snapshot          # compute risk for the fresh data
-    with psycopg.connect(dsn) as conn:
+    with psycopg.connect(dsn, prepare_threshold=None) as conn:
         refresh_snapshot(conn)
     return len(orders)
+
+
+SEED_LOCK = 724_001        # any constant; identifies the "seeding" advisory lock
+
+
+def seed_if_empty(dsn):
+    """Load the demo data the first time the app starts on an empty database.
+    An advisory lock makes concurrent cold starts wait instead of seeding twice."""
+    with psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as conn:
+        conn.execute("SELECT pg_advisory_lock(%s)", (SEED_LOCK,))
+        try:
+            exists = conn.execute("SELECT to_regclass('public.app_meta') IS NOT NULL").fetchone()[0]
+            if not exists:
+                seed(dsn)
+                return True
+            return False
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (SEED_LOCK,))
 
 
 if __name__ == "__main__":

@@ -130,12 +130,33 @@ export OPENAI_API_KEY=...  EXPORTOPS_MODEL=llama-3.3-70b-versatile
 In production the database user the app connects as must be allowed to switch to the copilot's
 read-only role: `GRANT copilot_ro TO <app user>;`.
 
+## Deploying (Vercel + Neon)
+
+The repo deploys to Vercel as-is: the React screens are served as static files and the API runs as
+a Python serverless function (`api/index.py`, configured in `vercel.json`).
+
+1. Import the repo in Vercel and deploy.
+2. In the project's **Storage** tab, connect a **Neon** Postgres database. It provides `DATABASE_URL`.
+3. Redeploy.
+
+On Vercel the app runs in **public demo mode**:
+- the synthetic demo data loads itself on the first visit (an advisory lock makes sure it loads once,
+  even when several cold starts happen together);
+- a daily Vercel cron job (`/api/demo/reset`) restores the demo data, so visitors' changes don't pile up;
+  set a `CRON_SECRET` environment variable to make that endpoint private;
+- imports are limited to 50 rows per file and 300 orders in total;
+- the AI copilot is switched off, because every question would spend the owner's API credit
+  (set `EXPORTOPS_PUBLIC_COPILOT=1` plus an LLM key to turn it on).
+
+Database connections are made pooler-safe for serverless: at most 2 per instance and no server-side
+prepared statements (Neon's connection pooler doesn't support them).
+
 ## Tests
 
 ```bash
 cd backend
 export EXPORTOPS_TEST_DSN=postgresql://postgres@localhost:5432/shipready_test   # a scratch database
-pytest                              # 45 tests: risk rules, packing, API, CSV import, copilot, SQL guard
+pytest                              # 51 tests: risk rules, packing, API, CSV import, copilot, SQL guard, demo mode
 python evals/run_eval.py --oracle   # eval harness check, no API key needed (40/40)
 ```
 

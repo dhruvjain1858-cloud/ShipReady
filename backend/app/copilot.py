@@ -12,6 +12,8 @@ If the data cannot answer a question, the model must say so instead of guessing.
 
 import json
 import re
+
+import psycopg
 from dataclasses import dataclass, field
 
 from .risk import today_from_db
@@ -83,11 +85,21 @@ def _parse(text):
     return json.loads(m.group(0))
 
 
+class CopilotUnavailable(RuntimeError):
+    """The database can't provide the read-only role, so the copilot refuses to run at all."""
+
+
 def run_readonly(conn, sql, timeout_ms=3000):
     """Second safety layer: read-only transaction, read-only role, statement timeout."""
     with conn.transaction(force_rollback=True):
         conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute("SET LOCAL ROLE copilot_ro")
+        try:
+            with conn.transaction():                     # savepoint, so a failure here is reported cleanly
+                conn.execute("SET LOCAL ROLE copilot_ro")
+        except (psycopg.errors.InsufficientPrivilege, psycopg.errors.InvalidParameterValue) as e:
+            raise CopilotUnavailable(
+                "The copilot's read-only database role is not available, so the copilot is disabled. "
+                "A database admin must run: GRANT copilot_ro TO <app user>;") from e
         conn.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
         cur = conn.execute(sql)
         columns = [d.name for d in cur.description]
@@ -125,6 +137,8 @@ def ask(llm, conn, question, max_retries=2):
             continue
         try:
             columns, rows = run_readonly(conn, safe)
+        except CopilotUnavailable:
+            raise                                      # a setup problem, not something the model can fix
         except Exception as e:                     # the database's message is the best hint for a retry
             msg = str(e).strip().splitlines()[0][:300]
             feedback = f"SQL:\n{sql}\nThe database returned an error: {msg}"
