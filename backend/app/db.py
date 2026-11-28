@@ -4,8 +4,9 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 # Local runs set EXPORTOPS_DSN; Vercel's Neon integration provides DATABASE_URL / POSTGRES_URL.
-DSN = (os.environ.get("EXPORTOPS_DSN") or os.environ.get("DATABASE_URL")
-       or os.environ.get("POSTGRES_URL") or "postgresql://postgres@localhost:5432/exportops")
+CONFIGURED_DSN = (os.environ.get("EXPORTOPS_DSN") or os.environ.get("DATABASE_URL")
+                  or os.environ.get("POSTGRES_URL"))
+DSN = CONFIGURED_DSN or "postgresql://postgres@localhost:5432/exportops"
 SERVERLESS = os.environ.get("VERCEL") == "1"
 # Hosted connection poolers (PgBouncer in transaction mode, as Neon uses) don't support
 # server-side prepared statements, so psycopg must never switch to them.

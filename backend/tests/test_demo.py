@@ -58,3 +58,13 @@ def test_empty_database_is_seeded_once(client):
         c.execute("DROP TABLE app_meta CASCADE")
     assert seed_if_empty(TEST_DSN) is True
     assert seed_if_empty(TEST_DSN) is False
+
+
+def test_health_and_clear_error_without_a_database(client, monkeypatch):
+    import app.db as dbmod
+    assert client.get("/api/health").json()["ok"] is True
+    monkeypatch.setattr(dbmod, "SERVERLESS", True)
+    monkeypatch.setattr(dbmod, "CONFIGURED_DSN", None)
+    r = client.get("/api/brief")
+    assert r.status_code == 503 and "Storage tab" in r.json()["detail"]
+    assert client.get("/api/health").json()["database_configured"] is False

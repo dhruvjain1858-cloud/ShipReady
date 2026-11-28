@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -43,12 +43,29 @@ async def lifespan(app):
 app = FastAPI(title="ShipReady", lifespan=lifespan)
 
 
+@app.get("/api/health")
+def health():
+    """Says what is configured, without touching the database, so a broken deploy is easy to diagnose."""
+    return {"ok": True, "demo": DEMO, "serverless": db.SERVERLESS,
+            "database_configured": bool(db.CONFIGURED_DSN)}
+
+
 @app.middleware("http")
 async def ensure_demo_data(request: Request, call_next):
     """In demo mode, load the demo data the first time an empty database is used."""
     global _data_checked
-    if DEMO and not _data_checked and request.url.path.startswith("/api/"):
-        await asyncio.to_thread(seed_if_empty, db.DSN)
+    path = request.url.path
+    if not path.startswith("/api/") or path == "/api/health":
+        return await call_next(request)
+    if db.SERVERLESS and not db.CONFIGURED_DSN:
+        return JSONResponse({"detail": "No database is connected. In Vercel, open the project's Storage tab, "
+                                       "connect a Neon database, then redeploy."}, status_code=503)
+    if DEMO and not _data_checked:
+        try:
+            await asyncio.to_thread(seed_if_empty, db.DSN)
+        except Exception as e:                    # report it instead of crashing the function
+            return JSONResponse({"detail": f"Could not prepare the demo database: {type(e).__name__}: "
+                                           f"{str(e).splitlines()[0][:200]}"}, status_code=503)
         _data_checked = True
     return await call_next(request)
 
