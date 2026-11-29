@@ -117,7 +117,9 @@ def list_orders(risk: str | None = None, port: str | None = None, status: str | 
     sql = """
         SELECT o.id, b.name AS buyer, o.destination_port AS port, o.order_date, o.ship_by, o.status,
                o.shipped_on, s.stage_code AS current_stage, s.started_on AS stage_started,
-               r.level AS risk, r.slack_days, r.reasons
+               r.level AS risk, r.slack_days, r.reasons,
+               (SELECT round(sum(l.qty * p.cbm_per_unit), 2) FROM order_lines l
+                  JOIN products p ON p.sku = l.sku WHERE l.order_id = o.id) AS cbm
         FROM orders o JOIN buyers b ON b.id = o.buyer_id
         LEFT JOIN order_stage_log s ON s.order_id = o.id AND s.completed_on IS NULL
         LEFT JOIN risk_snapshot r ON r.order_id = o.id
@@ -127,7 +129,10 @@ def list_orders(risk: str | None = None, port: str | None = None, status: str | 
         ORDER BY CASE r.level WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
                  r.slack_days NULLS LAST, o.ship_by"""
     with db.pool().connection() as conn:
-        return db.rows(conn, sql, {"risk": risk, "port": port, "status": status})
+        rows = db.rows(conn, sql, {"risk": risk, "port": port, "status": status})
+    for r in rows:   # containers this order would need on its own, same packing logic as the reports
+        r["containers"] = [c["type"] for c in reports._pack([float(r["cbm"] or 0)])] if r["cbm"] else []
+    return rows
 
 
 @app.get("/api/orders/{order_id}")
@@ -149,6 +154,8 @@ def get_order(order_id: str):
         order["issues"] = db.rows(conn, "SELECT * FROM material_issues WHERE order_id = %s ORDER BY id",
                                   (order_id,))
         order["margin"] = next((m for m in reports.margins(conn) if m["order_id"] == order_id), None)
+        cbm = round(sum(float(l["cbm"]) for l in order["lines"]), 2)
+        order["shipment"] = {"cbm": cbm, "containers": reports._pack([cbm]) if cbm else []}
         open_ = load_open_orders(conn, order_id)
         order["risk"] = _risk_dict(assess(open_[0], load_stages(conn), today_from_db(conn))) if open_ else None
         return order
