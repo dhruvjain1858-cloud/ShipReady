@@ -104,3 +104,10 @@ def test_csv_import_rejects_duplicates_and_missing_columns(client):
     assert "already exists" in client.post("/api/import", files={"file": ("a.csv", dup)}).json()["detail"]["errors"][0]
     r = client.post("/api/import", files={"file": ("a.csv", "order_id,qty\nX,1\n")})
     assert r.status_code == 422 and "Missing column" in r.json()["detail"]["errors"][0]
+
+
+def test_orders_carry_volume_and_container_hint(client):
+    rows = {r["id"]: r for r in client.get("/api/orders").json()}
+    assert float(rows["EO-2701"]["cbm"]) == 30.5 and rows["EO-2701"]["containers"] == ["40ft"]
+    detail = client.get("/api/orders/EO-2701").json()["shipment"]
+    assert detail["cbm"] == 30.5 and detail["containers"][0]["type"] == "40ft"
