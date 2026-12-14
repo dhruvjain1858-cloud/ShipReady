@@ -17,9 +17,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import copilot, db, reports
+from . import agent, copilot, db, reports, tracing
 from .importer import ImportError_, import_csv
-from .llm import LLMError, client_from_env
+from .llm import LLMError, client_from_env, model_name, tokens_used
 from .seed import seed, seed_if_empty
 from .risk import assess, load_open_orders, load_stages, refresh_snapshot, today_from_db
 
@@ -28,6 +28,7 @@ MAX_UPLOAD_BYTES = 1_000_000
 # resets it, and the AI copilot is off so visitors can't spend the owner's API credit.
 DEMO = os.environ.get("EXPORTOPS_DEMO") == "1" or db.SERVERLESS
 PUBLIC_COPILOT = os.environ.get("EXPORTOPS_PUBLIC_COPILOT") == "1"
+AI_DAILY_LIMIT = int(os.environ.get("EXPORTOPS_AI_DAILY_LIMIT", "200"))   # caps API spend per 24 h
 RESET_MIN_INTERVAL_S = 3600
 DEMO_MAX_IMPORT_ROWS = 50        # public demo: small imports only,
 DEMO_MAX_ORDERS = 300            # and a ceiling so visitors can't fill the free database
@@ -272,22 +273,63 @@ class Question(BaseModel):
     question: str = Field(min_length=3, max_length=300)
 
 
-@app.post("/api/copilot")
-def ask_copilot(body: Question):
+def _ai_client(conn):
     if DEMO and not PUBLIC_COPILOT:
-        raise HTTPException(503, "The AI copilot is switched off in this public demo so visitors can't use the "
-                                 "owner's API credit. Run ShipReady locally with an API key to try it (see README).")
+        raise HTTPException(503, "The AI features are switched off in this public demo so visitors can't use the "
+                                 "owner's API credit. Run ShipReady locally with an API key to try them (see README).")
     llm = client_from_env()
     if llm is None:
-        raise HTTPException(503, "The copilot needs an LLM. Set EXPORTOPS_LLM and an API key (see README).")
+        raise HTTPException(503, "The AI features need an LLM. Set EXPORTOPS_LLM and an API key (see README).")
+    if tracing.calls_today(conn) >= AI_DAILY_LIMIT:
+        raise HTTPException(429, f"The daily limit of {AI_DAILY_LIMIT} AI questions is used up. Try again tomorrow.")
+    return llm
+
+
+@app.post("/api/copilot")
+def ask_copilot(body: Question):
     with db.pool().connection() as conn:
+        llm = _ai_client(conn)
+        t0 = time.perf_counter()
+        start = tokens_used(llm)
         try:
             ans = copilot.ask(llm, conn, body.question)
         except LLMError as e:
+            tracing.record(conn, kind="sql", question=body.question, outcome="failed", error=str(e),
+                           model=model_name(llm), latency_ms=round((time.perf_counter() - t0) * 1000))
             raise HTTPException(502, str(e))
         except copilot.CopilotUnavailable as e:
             raise HTTPException(503, str(e))
+        end = tokens_used(llm)
+        tracing.record(conn, kind="sql", question=ans.question,
+                       outcome="failed" if not ans.ok else "refused" if ans.cannot_answer else "answered",
+                       answer=ans.cannot_answer or ans.explanation, error=ans.error, steps=ans.trace,
+                       model=model_name(llm), llm_calls=ans.attempts, input_tokens=end[0] - start[0],
+                       output_tokens=end[1] - start[1], latency_ms=round((time.perf_counter() - t0) * 1000))
     return {k: v for k, v in vars(ans).items() if k != "trace"} | {"retries": ans.attempts - 1}
+
+
+@app.post("/api/agent")
+def ask_agent(body: Question):
+    with db.pool().connection() as conn:
+        llm = _ai_client(conn)
+        t0 = time.perf_counter()
+        try:
+            ans = agent.ask(llm, conn, body.question)
+        except LLMError as e:
+            tracing.record(conn, kind="agent", question=body.question, outcome="failed", error=str(e),
+                           model=model_name(llm), latency_ms=round((time.perf_counter() - t0) * 1000))
+            raise HTTPException(502, str(e))
+        except copilot.CopilotUnavailable as e:
+            raise HTTPException(503, str(e))
+        ms = round((time.perf_counter() - t0) * 1000)
+        tracing.record(conn, **agent.trace_fields(ans, llm, ms))
+    return vars(ans) | {"latency_ms": ms}
+
+
+@app.get("/api/ai/traces")
+def ai_traces():
+    with db.pool().connection() as conn:
+        return tracing.summary(conn)
 
 
 # ---- import ------------------------------------------------------------------

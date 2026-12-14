@@ -35,6 +35,11 @@ export const api = {
     request("/copilot", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question }),
     }),
+  agent: (question) =>
+    request("/agent", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question }),
+    }),
+  traces: () => request("/ai/traces"),
   importCsv: (file) => {
     const form = new FormData();
     form.append("file", file);

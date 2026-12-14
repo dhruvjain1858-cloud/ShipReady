@@ -7,6 +7,7 @@ import OrderDetail from "./pages/OrderDetail.jsx";
 import Reports from "./pages/Reports.jsx";
 import Copilot from "./pages/Copilot.jsx";
 import Import from "./pages/Import.jsx";
+import AiLog from "./pages/AiLog.jsx";
 
 // Tiny hash router: #/orders/EO-2701 -> ["orders", "EO-2701"]
 function useRoute() {
@@ -20,7 +21,7 @@ function useRoute() {
   return route;
 }
 
-const NAV = [["", "Today"], ["orders", "Orders"], ["reports", "Reports"], ["copilot", "Ask"], ["import", "Import"]];
+const NAV = [["", "Today"], ["orders", "Orders"], ["reports", "Reports"], ["copilot", "Ask AI"], ["ai-log", "AI log"], ["import", "Import"]];
 
 export default function App() {
   const [page, id] = useRoute();
@@ -33,6 +34,7 @@ export default function App() {
   else if (page === "reports") content = <Reports />;
   else if (page === "copilot") content = <Copilot />;
   else if (page === "import") content = <Import />;
+  else if (page === "ai-log") content = <AiLog />;
   else content = <Brief />;
 
   return (

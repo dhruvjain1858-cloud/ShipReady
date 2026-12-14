@@ -22,6 +22,8 @@ jobs:
       - run: cd backend && pytest -q
       - name: Copilot eval harness (oracle, no API key)
         run: cd backend && python -m app.seed && python evals/run_eval.py --oracle
+      - name: Agent eval harness (scripted, no API key) - must pass every case
+        run: cd backend && python evals/run_agent_eval.py --scripted --min-score 1.0
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: cd frontend && npm ci && npm run build

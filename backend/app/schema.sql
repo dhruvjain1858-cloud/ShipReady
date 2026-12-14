@@ -102,3 +102,20 @@ DO $$ BEGIN
 EXCEPTION WHEN insufficient_privilege THEN
   RAISE NOTICE 'copilot_ro role not set up: %', SQLERRM;
 END $$;
+
+-- Log of AI calls (agent and SQL copilot). Not dropped above: it survives demo resets.
+CREATE TABLE IF NOT EXISTS ai_traces (
+    id            bigserial PRIMARY KEY,
+    at            timestamptz NOT NULL DEFAULT now(),
+    kind          text NOT NULL,
+    question      text NOT NULL,
+    outcome       text NOT NULL,
+    answer        text,
+    error         text,
+    steps         jsonb NOT NULL DEFAULT '[]',
+    model         text,
+    llm_calls     int NOT NULL DEFAULT 0,
+    input_tokens  int NOT NULL DEFAULT 0,
+    output_tokens int NOT NULL DEFAULT 0,
+    latency_ms    int NOT NULL DEFAULT 0
+);

@@ -1,8 +1,9 @@
 # ShipReady — Export Operations & Delivery-Risk Platform
 
 ShipReady tracks every order at a handicraft or furniture exporter from confirmation to shipment. It
-warns early which orders will miss their vessel cut-off and **why**, and it answers plain-English
-questions about the business from the database.
+warns early which orders will miss their vessel cut-off and **why**. An AI agent answers plain-English
+questions by choosing and calling read-only tools, and the same tools are available to Claude or any
+other AI client through an MCP server.
 
 **Live demo: [shipready-ebon.vercel.app](https://shipready-ebon.vercel.app)** (Vercel + Neon Postgres; the
 first visit after a quiet spell takes a few seconds to wake up).
@@ -21,7 +22,8 @@ first visit after a quiet spell takes a few seconds to wake up).
 | **Orders** | Every order with its current stage, ship-by date, slack and risk, riskiest first. Filter by risk or status, search by order, buyer or port. |
 | **Order detail** | The production timeline, why it is flagged, buttons to finish a stage, record a QC result or mark it shipped, material issues, and the order's margin. |
 | **Reports** | Which stage slows production down, a container plan that shares loads to the same port, open orders below a 15% margin, and on-time rate by port. |
-| **Ask** | An AI copilot that turns a question into a checked, read-only SQL query and shows the SQL with the answer, or says the data cannot answer it. |
+| **Ask AI** | An AI agent that picks tools (orders, one order's risk, reports, or a checked SQL query) and shows every step it took; or the SQL copilot, which shows the exact query. Both say so when the data cannot answer. |
+| **AI log** | Every AI question: outcome, steps, tokens and time, plus success rate, p95 latency and tool usage, so failures can be found and fixed. |
 | **Import** | Upload orders from a spreadsheet (CSV). Every row is checked first; one bad row means nothing is imported, and every problem is listed by line. |
 
 ## The delivery-risk engine
@@ -81,6 +83,54 @@ match the correct query's rows. The harness itself is checked with `--oracle`, w
 |---|---|---|---|---|---|---|
 | _run `python evals/run_eval.py` with an API key to fill this in_ | | | | | | |
 
+## The AI agent
+
+```
+question ─► LLM ─► tool calls ─► results ─► LLM ─► … ─► answer      (max 6 rounds, every step logged)
+```
+
+| Tool | What it returns |
+|---|---|
+| `daily_brief` | Risk counts, orders needing attention with reason and action, shipments due this week |
+| `list_orders` | Orders filtered by risk, port or status, riskiest first |
+| `get_order` | One order's stages, open issues, margin, and each risk flag with its recommended action |
+| `get_report` | Bottlenecks, margins, container plan or on-time rate |
+| `ask_database` | Anything else: hands the question to the guarded SQL copilot below |
+
+- **Read-only by design.** No tool can change data; `ask_database` goes through both SQL safety layers.
+- **Errors go back to the model.** A wrong order id, an unknown report or bad arguments come back as a
+  message the model can act on, instead of crashing the request.
+- **Native tool calling** for OpenAI-compatible APIs and Claude, in one small client without SDKs.
+- **Traced.** Each question is stored in `ai_traces` with the tool steps, tokens, latency and outcome
+  (answered, declined, failed). The **AI log** page summarises them.
+- **Cost guard.** At most `EXPORTOPS_AI_DAILY_LIMIT` (default 200) AI questions per 24 hours.
+
+**Agent eval:** `backend/evals/agent_cases.jsonl` has 20 questions: 15 with required facts in the answer
+(order ids, numbers) and expected tools, and 5 it must decline (forecasts, opinions, an order that
+doesn't exist, the weather). A case passes only when the agent called a right tool **and** every
+required fact is in its answer. `--min-score` makes the run fail below a pass rate, so a prompt or
+model change that makes the agent worse is caught. `--scripted` replays reference tool calls with no
+API key, which proves every required fact is reachable through the tools; CI requires 20/20.
+
+| Model | Pass rate | Tool choice | Answer accuracy | Declines | Avg tokens | Avg time |
+|---|---|---|---|---|---|---|
+| _run `python evals/run_agent_eval.py` with an API key to fill this in_ | | | | | | |
+
+## MCP server: use ShipReady from Claude
+
+`backend/mcp_server.py` exposes the same read-only tools over the Model Context Protocol, plus
+`run_sql` (the client's model writes a SELECT, which passes the same SQL guard and read-only role)
+and a `shipready://schema` resource with the tables and business terms.
+
+```json
+{"mcpServers": {"shipready": {
+  "command": "python", "args": ["/path/to/ShipReady/backend/mcp_server.py"],
+  "env": {"EXPORTOPS_DSN": "postgresql://postgres@localhost:5432/shipready"}}}}
+```
+
+Add that to Claude Desktop's `claude_desktop_config.json` (or `claude mcp add` in Claude Code), then ask
+"Which orders should I worry about today?". The tests drive the server through a real MCP client.
+
 ## Results on the demo data
 
 | | |
@@ -123,7 +173,7 @@ python -m app.seed                                     # load the synthetic demo
 uvicorn app.main:app --port 8000                       # open http://localhost:8000
 ```
 
-The copilot needs an LLM key, for example Groq's free tier:
+The agent and copilot need an LLM key, for example Groq's free tier:
 
 ```bash
 export EXPORTOPS_LLM=openai EXPORTOPS_BASE_URL=https://api.groq.com/openai/v1
@@ -148,8 +198,8 @@ On Vercel the app runs in **public demo mode**:
 - a daily Vercel cron job (`/api/demo/reset`) restores the demo data, so visitors' changes don't pile up;
   set a `CRON_SECRET` environment variable to make that endpoint private;
 - imports are limited to 50 rows per file and 300 orders in total;
-- the AI copilot is switched off, because every question would spend the owner's API credit
-  (set `EXPORTOPS_PUBLIC_COPILOT=1` plus an LLM key to turn it on).
+- the AI agent and copilot are switched off, because every question would spend the owner's API credit
+  (set `EXPORTOPS_PUBLIC_COPILOT=1` plus an LLM key to turn them on; the daily limit still applies).
 
 Database connections are made pooler-safe for serverless: at most 2 per instance and no server-side
 prepared statements (Neon's connection pooler doesn't support them).
@@ -159,11 +209,13 @@ prepared statements (Neon's connection pooler doesn't support them).
 ```bash
 cd backend
 export EXPORTOPS_TEST_DSN=postgresql://postgres@localhost:5432/shipready_test   # a scratch database
-pytest                              # 51 tests: risk rules, packing, API, CSV import, copilot, SQL guard, demo mode
-python evals/run_eval.py --oracle   # eval harness check, no API key needed (40/40)
+pytest                                   # 76 tests: risk rules, packing, API, CSV import, copilot, SQL guard,
+                                         # agent, tool calling formats, tracing, MCP server, eval scoring, demo mode
+python evals/run_eval.py --oracle        # SQL eval harness check, no API key needed (40/40)
+python evals/run_agent_eval.py --scripted --min-score 1   # agent eval harness check (20/20)
 ```
 
-CI runs the tests, the eval harness and the frontend build on every push.
+CI runs the tests, both eval harnesses and the frontend build on every push.
 
 ## Code map
 
@@ -171,7 +223,12 @@ CI runs the tests, the eval harness and the frontend build on every push.
 |---|---|
 | `backend/app/risk.py` | Delivery-risk rules and the risk snapshot |
 | `backend/app/reports.py` | Bottlenecks, margins, container plan, on-time rate, daily brief |
-| `backend/app/copilot.py` | AI copilot: prompt, glossary, retries, read-only execution |
+| `backend/app/agent.py` | AI agent: tool-calling loop, step limit, step log |
+| `backend/app/tools.py` | Read-only tools shared by the agent and the MCP server |
+| `backend/app/tracing.py` | AI call log and the AI log summary |
+| `backend/app/llm.py` | LLM clients: OpenAI-compatible and Claude, text and tool calling |
+| `backend/mcp_server.py` | MCP server for Claude Desktop, Claude Code and other MCP clients |
+| `backend/app/copilot.py` | SQL copilot: prompt, glossary, retries, read-only execution |
 | `backend/app/sqlguard.py` | Parser-based SQL safety check |
 | `backend/app/importer.py` | Validated CSV import |
 | `backend/app/main.py` | FastAPI endpoints |

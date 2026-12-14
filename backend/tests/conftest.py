@@ -17,6 +17,9 @@ def client():
 
     db.close()
     seed(TEST_DSN)
+    import psycopg
+    with psycopg.connect(TEST_DSN, autocommit=True) as c:     # the AI log survives seeding; tests start empty
+        c.execute("TRUNCATE ai_traces")
     with TestClient(app) as c:
         yield c
     db.close()
